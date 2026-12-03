@@ -296,30 +296,31 @@ def validate_md(graph, profile):
             if n_errors > 0:
                 completeness_score = 0
             else:
+
+                # completeness_score = round(
+                #     (
+                #         +2 * (n_profile_rec_props - n_warnings)
+                #         + 1 * (n_profile_opt_props - n_infos)
+                #     )
+                #     * 100
+                #     / (+2 * (n_profile_rec_props) + 1 * (n_profile_opt_props)),
+                #     2,
+                # )
+
                 completeness_score = round(
                     (
-                        +2 * (n_profile_rec_props - n_warnings)
+                        3 * (n_profile_min_props - n_errors)
+                        + 2 * (n_profile_rec_props - n_warnings)
                         + 1 * (n_profile_opt_props - n_infos)
                     )
                     * 100
-                    / (+2 * (n_profile_rec_props) + 1 * (n_profile_opt_props)),
+                    / (
+                        3 * (n_profile_min_props)
+                        + 2 * (n_profile_rec_props)
+                        + 1 * (n_profile_opt_props)
+                    ),
                     2,
                 )
-
-            # completeness_score = round(
-            #     (
-            #         3 * (n_profile_min_props - n_errors)
-            #         + 2 * (n_profile_rec_props - n_warnings)
-            #         + 1 * (n_profile_opt_props - n_infos)
-            #     )
-            #     * 100
-            #     / (
-            #         3 * (n_profile_min_props)
-            #         + 2 * (n_profile_rec_props)
-            #         + 1 * (n_profile_opt_props)
-            #     ),
-            #     2,
-            # )
 
             results[str(s)]["completeness_score"] = completeness_score
 
