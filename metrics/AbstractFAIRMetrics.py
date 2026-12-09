@@ -1,12 +1,19 @@
 from abc import ABC, abstractmethod
 import logging
+from typing import Optional, cast
 from metrics.Evaluation import Evaluation
+from metrics.util import get_disk_cache
+
+logger = logging.getLogger(__name__)
+
+TTL_EVAL = 60
 
 
 class AbstractFAIRMetrics(ABC):
 
     COMMON_SPARQL_PREFIX = """
 PREFIX schema: <http://schema.org/>
+PREFIX schema_s: <https://schema.org/>
 PREFIX dct: <http://purl.org/dc/terms/>
 PREFIX dcat: <http://www.w3.org/ns/dcat#>
 PREFIX doap: <http://usefulinc.com/ns/doap#>
@@ -21,7 +28,7 @@ PREFIX skos: <http://www.w3.org/2004/02/skos/core#>
 PREFIX odrl: <http://www.w3.org/ns/odrl/2/>
     """
 
-    cache = {}
+    dcache = get_disk_cache()
 
     def __init__(self, web_resource=None):
         self.name = "My metric name"
@@ -36,7 +43,8 @@ PREFIX odrl: <http://www.w3.org/ns/odrl/2/>
         self.updated_at = "My update date"
         self.requests_status_code = "Status code for requests"
         self.web_resource = web_resource
-        self.evaluation = "My evaluation"
+        # created on demand, see get_evaluation()
+        self.evaluation: Optional[Evaluation] = None
 
     # name
     def get_name(self):
@@ -74,8 +82,19 @@ PREFIX odrl: <http://www.w3.org/ns/odrl/2/>
     def get_web_resource(self):
         return self.web_resource
 
-    def get_evaluation(self):
-        return self.evaluation
+    def require_web_resource(self):
+        """
+        :return: the web resource to evaluate.
+        :raises ValueError: if none was provided.
+        """
+        if self.web_resource is None:
+            raise ValueError("no web resource was provided to evaluate")
+        return self.web_resource
+
+    def get_evaluation(self) -> Evaluation:
+        if self.evaluation is None:
+            self.set_new_evaluation()
+        return cast(Evaluation, self.evaluation)
 
     def set_id(self, id):
         self.id = id
@@ -102,46 +121,60 @@ PREFIX odrl: <http://www.w3.org/ns/odrl/2/>
         # Check in the cache if the metrics has not been computed yet
         try:
 
-            url = self.get_web_resource().get_url()
+            web_resource = self.require_web_resource()
+            url = web_resource.get_url()
             eval.set_target_uri(url)
-            eval.set_web_resource(self.get_web_resource())
-            if url in AbstractFAIRMetrics.cache.keys():
+            eval.set_web_resource(web_resource)
 
-                if self.get_principle_tag() in AbstractFAIRMetrics.cache[url].keys():
-                    # logging.warning(
-                    #    f"Reusing cached result from {self.get_principle_tag()}"
-                    # )
-                    return AbstractFAIRMetrics.cache[url][self.get_principle_tag()]
-            else:
-                AbstractFAIRMetrics.cache[url] = {}
+            cache_key = self.get_principle_tag() + "_" + url
+
+            if self.dcache.get(cache_key) is not None:
+                logging.info(
+                    f"Reusing cached result for {self.get_principle_tag()} and URL {url}"
+                )
+                score = self.dcache.get(cache_key)
+                self.get_evaluation().set_end_time()
+                self.get_evaluation().set_score(float(score))
+                return self.get_evaluation()
 
             if self.strong_evaluate().get_score() == "2":
-                # print("STRONG")
                 self.get_evaluation().set_end_time()
-                AbstractFAIRMetrics.cache[url][
-                    self.get_principle_tag()
-                ] = self.get_evaluation()
-
+                self.dcache.set(
+                    cache_key, str(self.get_evaluation().get_score()), expire=TTL_EVAL
+                )
                 return self.get_evaluation()
             elif self.weak_evaluate().get_score() == "1":
-                # print("WEAK")
                 self.get_evaluation().set_end_time()
-                AbstractFAIRMetrics.cache[url][
-                    self.get_principle_tag()
-                ] = self.get_evaluation()
+                self.dcache.set(
+                    cache_key, str(self.get_evaluation().get_score()), expire=TTL_EVAL
+                )
 
                 return self.get_evaluation()
             else:
-                # print("NO")
                 self.get_evaluation().set_end_time()
-                AbstractFAIRMetrics.cache[url][
-                    self.get_principle_tag()
-                ] = self.get_evaluation()
-
+                self.dcache.set(
+                    cache_key, str(self.get_evaluation().get_score()), expire=TTL_EVAL
+                )
                 return self.get_evaluation()
-        except AttributeError as err:
-            print(err)
-            logging.warning("No web_resource set")
+        except Exception as err:
+            # Never return None: callers expect an Evaluation, a failed one scores 0
+            # and says why. Failures are not cached, so a retry can succeed.
+            logger.exception(
+                f"Evaluation of metric {self.get_principle_tag()} failed: {err}"
+            )
+            reason = (
+                f"Evaluation of metric {self.get_principle_tag()} failed "
+                f"({type(err).__name__}: {err})"
+            )
+            eval.log_error(reason)
+            eval.set_reason(reason)
+            eval.set_recommendations(
+                "The metric could not be evaluated because of an error. "
+                "Check that the resource is reachable and try again."
+            )
+            eval.set_score(0)
+            eval.set_end_time()
+            return eval
 
     @abstractmethod
     def weak_evaluate(self) -> Evaluation:

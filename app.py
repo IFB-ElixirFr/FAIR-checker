@@ -1,85 +1,111 @@
 import copy
-
-import eventlet
-
-# from https://github.com/eventlet/eventlet/issues/670
-# eventlet.monkey_patch(select=False)
-eventlet.monkey_patch()
-
+import argparse
+import atexit
+import functools
+import io
+import json
+import logging
+import logging.config
+import os
+import secrets
 import sys
+import time
+import uuid
+from urllib.parse import urlparse
+from argparse import RawTextHelpFormatter
+from datetime import datetime, timedelta
+from json import JSONDecodeError
+from os import path
+
+import git
+import rdflib
+import requests
+
+# requests.packages.urllib3.disable_warnings(
+#    requests.packages.urllib3.exceptions.InsecureRequestWarning
+# )
+from apscheduler.schedulers.background import BackgroundScheduler
+from bson import ObjectId
+from bson.errors import InvalidId
+from dotenv import dotenv_values
 from flask import (
     Flask,
     Response,
-    request,
+    make_response,
     render_template,
+    request,
     send_file,
     send_from_directory,
-    make_response,
 )
-from flask_restx import Resource, Api, fields, reqparse
-from flask_cors import CORS
-from flask_socketio import SocketIO
-from flask_socketio import emit
 from flask_caching import Cache
-from os import path
-from dotenv import dotenv_values
-import secrets
-import time
-from string import Template
-import os
-import io
-import uuid
-import argparse
-import functools
-from argparse import RawTextHelpFormatter
-from datetime import datetime, timedelta
-import json
-from json import JSONDecodeError
-from pathlib import Path
-import rdflib
+from flask_cors import CORS
+from flask_restx import Api, Resource, fields, reqparse
+from flask_socketio import SocketIO, emit
+from pymongo import MongoClient
 from rdflib import ConjunctiveGraph, URIRef
-import extruct
-import logging
+from requests.exceptions import ConnectionError
 from rich.console import Console
+from rich.progress import track
 from rich.table import Table
 from rich.text import Text
-from rich.progress import track
+
 import metrics.util as util
 from metrics import test_metric
-from metrics.FAIRMetricsFactory import FAIRMetricsFactory
-from metrics.WebResource import WebResource
-from metrics.Evaluation import Result, Evaluation
-from profiles.bioschemas_shape_gen import validate_any_from_KG
-from metrics.util import SOURCE, inspect_onto_reg
+from metrics.Evaluation import Evaluation, Result
+from metrics.util import (
+    _assessment_to_rdf,
+    _negotiate_rdf_response,
+    _build_metric_kg,
+    _ACCEPT_MAP,
+    _FORMAT_PARAM,
+)
 from metrics.F1B_Impl import F1B_Impl
+from metrics.FAIRMetricsFactory import FAIRMetricsFactory
+from metrics.util import SOURCE, inspect_onto_reg
+from metrics.util import get_LOV_status
+from metrics.WebResource import WebResource
+from profiles.DataciteProfile import datacite_profile, validate_md
+from profiles.BiosampleProfile import ena53_profile, validate_md as validate_md_ena53
 from profiles.ProfileFactory import (
     PROFILES,
+    dyn_evaluate_profile_with_conformsto,
+    evaluate_profile_from_type,
     load_profiles,
     update_profiles,
-    evaluate_profile_from_type,
-    dyn_evaluate_profile_with_conformsto,
 )
-
-import atexit
-import requests
-from requests.exceptions import ConnectionError
-from pymongo import MongoClient
-from bson import ObjectId
-from bson.errors import InvalidId
-
-requests.packages.urllib3.disable_warnings(
-    requests.packages.urllib3.exceptions.InsecureRequestWarning
-)
-from apscheduler.schedulers.background import BackgroundScheduler
-
-import git
 
 basedir = path.abspath(path.dirname(__file__))
 
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="[%(asctime)s] %(levelname)s [%(name)s.%(funcName)s:%(lineno)d] %(message)s",
+    datefmt="%Y-%b-%d %H:%M:%S",
+    stream=sys.stdout,
+)
+
 app = Flask(__name__)
+app_env = os.getenv("FAIR_CHECKER_ENV", os.getenv("FLASK_ENV", "development")).lower()
 
 app.config.SWAGGER_UI_OPERATION_ID = True
 app.config.SWAGGER_UI_REQUEST_DURATION = True
+
+APP_LOGGER_NAME = "fair_checker"
+
+for name in (
+    "werkzeug",
+    "gunicorn.access",
+    "gunicorn.error",
+    "urllib3",
+    "engineio",
+    "socketio",
+    "git",
+    "apscheduler",
+    "selenium",
+    "playwright",
+):
+    logging.getLogger(name).setLevel(logging.CRITICAL)
+
+logger = logging.getLogger(__name__)
 
 
 @app.route("/")
@@ -97,72 +123,38 @@ app.logger.propagate = False
 CORS(app)
 app.config["CORS_HEADERS"] = "Content-Type"
 
-prod_logger = logging.getLogger("PROD")
-dev_logger = logging.getLogger("DEV")
-app_logger = logging.getLogger("app")
-root_logger = logging.getLogger("root")
-app_logger.propagate = False
-root_logger.propagate = False
-
-# loggers = [logging.getLogger(name) for name in logging.root.manager.loggerDict]
-# for logger in loggers:
-#     print(logger)
-
-print(f'ENV is set to: {app.config["ENV"]}')
-
-if app.config["ENV"] == "production":
+if app_env == "production":
     app.config.from_object("config.ProductionConfig")
-
-    prod_log_handler = logging.FileHandler("prod.log")
-    # prod_log_handler = logging.StreamHandler(sys.stdout)
-
-    # Add a formatter
-    prod_formatter = logging.Formatter(
-        "%(asctime)s - [%(levelname)s] %(message)s", "%d/%m/%Y %H:%M:%S"
-    )
-
-    prod_log_handler.setFormatter(prod_formatter)
-    prod_logger.addHandler(prod_log_handler)
-
-    prod_logger.setLevel(logging.INFO)
-
-    # Prevent DEV logger from output
-    dev_logger.propagate = False
-
-    # Update bioschemas profile when starting server in production
-    # update_profiles()
+elif app_env == "staging":
+    app.config.from_object("config.StagingConfig")
+    if not app.config["SERVER_URL"]:
+        raise RuntimeError(
+            "SERVER_URL must be set (in .env or the environment) when "
+            "FAIR_CHECKER_ENV=staging: it is the base of the IRIs of the results."
+        )
 else:
     app.config.from_object("config.DevelopmentConfig")
+    # A public SERVER_URL in development usually means FAIR_CHECKER_ENV was
+    # forgotten on a server: the IRIs of the results would then be built from
+    # SERVER_URL instead of the persistent W3ID ones used in production.
+    _host = urlparse(app.config["SERVER_URL"]).hostname
+    if _host not in ("localhost", "127.0.0.1", "::1", "0.0.0.0"):
+        logging.warning(
+            f"FAIR_CHECKER_ENV is '{app_env}' (development config) but SERVER_URL "
+            f"is not a local address ({app.config['SERVER_URL']}). Result IRIs will "
+            "be built from SERVER_URL; set FAIR_CHECKER_ENV=production or staging "
+            "if this is a public server."
+        )
 
-    dev_log_handler = logging.StreamHandler()
-    # Add a formatter
-    dev_formatter = logging.Formatter(
-        "[%(name)s-%(levelname)s][%(filename)s-%(lineno)d] - %(message)s",
-    )
-
-    dev_log_handler.setFormatter(dev_formatter)
-    dev_logger.addHandler(dev_log_handler)
-    dev_logger.setLevel(logging.DEBUG)
-
-    # Prevent PROD logger from output
-    prod_logger.propagate = False
-
-# dev_logger.warning("Watch out dev!")
-# dev_logger.info("I told you so dev")
-# dev_logger.debug("DEBUG dev")
-#
-# prod_logger.warning("Watch out prod!")
-# prod_logger.info("I told you so prod")
-# prod_logger.debug("DEBUG prod")
-
+app.config["APP_ENV"] = app_env
 
 api = Api(
     app=app,
     title="FAIR-Checker API",
     doc="/swagger",
     base_path="https://fair-checker.france-bioinformatique.fr",
-    # base_url=app.config["SERVER_IP"],
-    description=app.config["SERVER_IP"],
+    # base_url=app.config["SERVER_URL"],
+    description=app.config["SERVER_URL"],
     # url_scheme="https://fair-checker.france-bioinformatique.fr/",
 )
 
@@ -177,8 +169,9 @@ fc_inspect_namespace = api.namespace(
 )
 
 cache = Cache(app)
-socketio = SocketIO(app, async_mode="threading")
-socketio.init_app(app, cors_allowed_origins="*", async_mode="eventlet")
+# socketio = SocketIO(app, cors_allowed_origins="*", async_mode="eventlet")
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+app.logger.info("SocketIO async_mode=%s", socketio.async_mode)
 
 app.secret_key = secrets.token_urlsafe(16)
 
@@ -240,21 +233,19 @@ DICT_TEMP_RES = {}
 
 # Get status from bioportal external service
 try:
-    STATUS_BIOPORTAL = requests.head("https://data.bioontology.org/search").status_code
+    STATUS_BIOPORTAL = requests.head("https://data.bioontology.org/").status_code
 except ConnectionError:
     STATUS_BIOPORTAL = 0
 
-# Get statust from OLS external service
+# Get status from OLS external service
 try:
     STATUS_OLS = requests.head("https://www.ebi.ac.uk/ols4/index").status_code
 except ConnectionError:
     STATUS_OLS = 0
 
-# Get statust from LOV external service
+# Get status from LOV external service
 try:
-    STATUS_LOV = requests.head(
-        "https://lov.linkeddata.es/dataset/lov/sparql"
-    ).status_code
+    STATUS_LOV = get_LOV_status()
 except ConnectionError:
     STATUS_LOV = 0
 
@@ -270,7 +261,7 @@ def display_info():
     try:
         env_banner_info = dotenv_values(".env")["BANNER_INFO"]
     except KeyError:
-        dev_logger.warning(
+        app.logger.warning(
             "BANNER_INFO is not set in .env (e.g. BANNER_INFO='Write your message here')"
         )
         DICT_BANNER_INFO["banner_message_info"].pop("env_info", None)
@@ -287,11 +278,9 @@ def display_info():
 def update_vocab_status():
     global DICT_BANNER_INFO, STATUS_BIOPORTAL, STATUS_OLS, STATUS_LOV  # noqa: F824
 
-    STATUS_BIOPORTAL = requests.head("https://data.bioontology.org/search").status_code
+    STATUS_BIOPORTAL = requests.head("https://data.bioontology.org/").status_code
     STATUS_OLS = requests.head("https://www.ebi.ac.uk/ols4/index").status_code
-    STATUS_LOV = requests.head(
-        "https://lov.linkeddata.es/dataset/lov/sparql"
-    ).status_code
+    STATUS_LOV = get_LOV_status()
 
     if STATUS_BIOPORTAL != 200:
         info_bioportal = "BioPortal might not be reachable. Status code: " + str(
@@ -313,7 +302,7 @@ def update_vocab_status():
     else:
         DICT_BANNER_INFO["banner_message_info"].pop("status_lov", None)
 
-    prod_logger.info("Updating banner status")
+    app.logger.info("Updating banner status")
 
 
 profiles = PROFILES
@@ -327,16 +316,25 @@ def display_vocab_status():
 
 
 scheduler = BackgroundScheduler()
-scheduler.add_job(func=update_vocab_status, trigger="interval", seconds=600)
+scheduler.add_job(func=update_vocab_status, trigger="interval", seconds=604800)
 scheduler.add_job(
     func=F1B_Impl.update_identifiers_org_dump, trigger="interval", seconds=604800
 )
 scheduler.add_job(func=update_profiles, trigger="interval", seconds=604800)
 scheduler.add_job(func=util.gen_usage_statistics, trigger="interval", seconds=10000)
+scheduler.add_job(
+    func=util.clean_cache,
+    trigger="interval",
+    seconds=86400,
+)  # daily disk cache cleaning
 scheduler.start()
+
+app.logger.info("Background scheduler started")
 
 # Shut down the scheduler when exiting the app
 atexit.register(lambda: scheduler.shutdown())
+
+# util.clean_cache()  # clean cache at server startup
 
 
 @app.context_processor
@@ -369,9 +367,9 @@ def documentation(filename):
 @app.route("/")
 def home():
     return render_template(
-        # "index.html",
-        # title="FAIR-Checker",
-        # subtitle="Improve the FAIRness of your web resources",
+        "index.html",
+        title="FAIR-Checker",
+        subtitle="Improve the FAIRness of your web resources",
     )
 
 
@@ -389,6 +387,41 @@ def terms():
     return render_template(
         "terms.html",
         title="Terms of use",
+    )
+
+
+@app.route("/test/<tag>")
+def metric_detail(tag):
+    tag = tag.upper()
+    metrics_by_tag = {
+        m.get_principle_tag(): m for m in FAIRMetricsFactory.get_FC_impl()
+    }
+    metric = metrics_by_tag.get(tag)
+    if metric is None:
+        from flask import abort
+
+        abort(404)
+
+    best = request.accept_mimetypes.best_match(
+        ["text/html"] + list(_ACCEPT_MAP.keys()),
+        default="text/html",
+    )
+    fmt_param = request.args.get("format", "").lower()
+
+    if best != "text/html" or fmt_param in _FORMAT_PARAM:
+        kg = _build_metric_kg(metric, request.url)
+        return _negotiate_rdf_response(kg, tag, request.url, "test")
+
+    return render_template(
+        "metric_detail.html",
+        title=metric.get_principle_tag(),
+        subtitle=metric.get_name(),
+        tag=metric.get_principle_tag(),
+        name=metric.get_name(),
+        desc=metric.get_desc(),
+        principle=metric.get_principle(),
+        implem=metric.get_implem(),
+        updated_at=metric.get_update_date(),
     )
 
 
@@ -414,6 +447,26 @@ def statistics():
         r_success_30=usage_stats["r_success_30"],
         r_failures_30=usage_stats["r_failures_30"],
         total_monthly=usage_stats["total_monthly"],
+    )
+
+
+@app.route("/cache")
+def cache_inspector():
+    # hidden page: deliberately not linked from the menu
+    entries, others = util.list_registry_cache()
+    registries = {}
+    for e in entries:
+        counts = registries.setdefault(e["registry"], {"true": 0, "false": 0})
+        counts["true" if e["answer"] else "false"] += 1
+    most_accessed = util.most_accessed_uris(entries)
+    return render_template(
+        "cache_inspector.html",
+        title="Cache inspector",
+        subtitle="Registry lookups currently held in the cache",
+        entries=entries,
+        most_accessed=most_accessed,
+        registries=dict(sorted(registries.items())),
+        others=others,
     )
 
 
@@ -461,17 +514,18 @@ for key in METRICS_CUSTOM.keys():
     generate_check_api(METRICS_CUSTOM[key])
 
 
-@app.route("/data/<ID>")
-def derefLD(ID):
-    mimetype = None
-    if "Content-Type" in request.headers:
-        mimetype = request.headers["Content-Type"].split(";")[0]
-
+@app.route("/eval/<ID>")
+def deref_eval_LD(ID):
     try:
-        client = MongoClient()
-        db = client.fair_checker
-        evaluations = db.evaluations
-        eval_json = evaluations.find_one({"_id": ObjectId(ID)})
+        db = MongoClient().fair_checker
+        eval_json = db.evaluations.find_one({"_id": ObjectId(ID)})
+        if eval_json is None:
+            return Response(
+                f"Cannot find evaluation {ID}", mimetype="text/plain", status=404
+            )
+            return Response(
+                f"Cannot find evaluation {ID}", mimetype="text/plain", status=404
+            )
         e = Evaluation()
         e.build_from_json(data=eval_json)
         ttl = e.to_rdf_turtle(id=ID)
@@ -479,106 +533,33 @@ def derefLD(ID):
         try:
             kg.parse(data=ttl, format="turtle")
         except Exception:
-            return Response(
-                "Error while parsing RDF:\n\n" + e.to_rdf_turtle(id=ID), mimetype="text"
-            )
-        if mimetype == "application/json":
-            return Response(kg.serialize(format="json-ld"), mimetype="application/json")
-        elif mimetype == "application/ld+json":
-            return Response(
-                kg.serialize(format="json-ld"), mimetype="application/ld+json"
-            )
-        elif mimetype == "application/rdf+xml":
-            return Response(kg.serialize(format="xml"), mimetype="application/rdf+xml")
-        elif mimetype == "text/n3":
-            return Response(kg.serialize(format="nt"), mimetype="text/n3")
-        elif mimetype == "text/nt":
-            return Response(kg.serialize(format="nt"), mimetype="text/n3")
-        elif mimetype == "text/turtle":
-            return Response(kg.serialize(format="turtle"), mimetype="text/turtle")
-        else:
-            return Response(kg.serialize(format="turtle"), mimetype="text/turtle")
+            return Response("Error while parsing RDF:\n\n" + ttl, mimetype="text/plain")
+        return _negotiate_rdf_response(kg, ID, e.get_target_uri(), "/eval")
     except InvalidId:
-        return Response(f"Cannot find evaluation {ID}", mimetype="text")
+        return Response(f"Invalid ID: {ID}", mimetype="text/plain", status=400)
 
 
-# Generate machine readable FAIR assessment report
 @app.route("/assessment/<ID>")
 def deref_assessment_LD(ID):
-    mimetype = None
-    if "Content-Type" in request.headers:
-        mimetype = request.headers["Content-Type"].split(";")[0]
     try:
-        client = MongoClient()
-        db = client.fair_checker
-        assessments = db.assessments
-        assess_json = assessments.find_one({"_id": ObjectId(ID)})
-
-        target_url = assess_json["target_url"]
-        score = assess_json["score"]
-        evals = assess_json["wasDerivedFrom"]
-        genAtTime = assess_json["generatedAtTime"]
-
-        print(target_url)
-        print(score)
-        print(evals)
-
-        prefix = """
-@prefix daq: <http://purl.org/eis/vocab/daq#> .
-@prefix dcat: <http://www.w3.org/ns/dcat#> .
-@prefix dcterms: <http://purl.org/dc/terms/> .
-@prefix dqv: <http://www.w3.org/ns/dqv#> .
-@prefix duv: <http://www.w3.org/ns/duv#> .
-@prefix oa: <http://www.w3.org/ns/oa#> .
-@prefix prov: <http://www.w3.org/ns/prov#> .
-@prefix sdmx-attribute: <http://purl.org/linked-data/sdmx/2009/attribute#> .
-@prefix skos: <http://www.w3.org/2004/02/skos/core#> .
-@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
-@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-
-@prefix : <https://fair-checker.france-bioinformatique.fr/data/> .
-"""
-        assess_tpl = """
-:$id
-    a dqv:QualityMeasurement ;
-    dqv:computedOn <$url> ;
-    dqv:value "$value"^^xsd:integer ;
-    prov:generatedAtTime "$date"^^xsd:dateTime ;
-    prov:wasAttributedTo <https://github.com/IFB-ElixirFr/fair-checker> ;
-    prov:wasDerivedFrom $evaluations ;
-    rdfs:seeAlso <https://doi.org/10.1186/s13326-023-00289-5> ."""
-
-        assess_ttl = Template(assess_tpl).safe_substitute(
-            id=str(ID),
-            url=target_url,
-            value=score,
-            date=genAtTime.isoformat(),
-            evaluations="<" + ">, <".join(evals) + ">",
-        )
-        ttl = prefix + assess_ttl
-        print(ttl)
-
+        db = MongoClient().fair_checker
+        assess_json = db.assessments.find_one({"_id": ObjectId(ID)})
+        if assess_json is None:
+            return Response(
+                f"Cannot find assessment {ID}", mimetype="text/plain", status=404
+            )
+            return Response(
+                f"Cannot find assessment {ID}", mimetype="text/plain", status=404
+            )
+        ttl = _assessment_to_rdf(assess_json)
         kg = ConjunctiveGraph()
         try:
             kg.parse(data=ttl, format="turtle")
         except Exception:
-            return Response("Error while parsing RDF:\n\n" + ttl, mimetype="text")
-        if mimetype == "application/json":
-            return Response(kg.serialize(format="json-ld"), mimetype="application/json")
-        elif mimetype == "application/ld+json":
-            return Response(
-                kg.serialize(format="json-ld"), mimetype="application/ld+json"
-            )
-        elif mimetype == "application/rdf+xml":
-            return Response(kg.serialize(format="xml"), mimetype="application/rdf+xml")
-        elif mimetype == "text/n3":
-            return Response(kg.serialize(format="n3"), mimetype="text/n3")
-        elif mimetype == "text/turtle":
-            return Response(kg.serialize(format="turtle"), mimetype="text/turtle")
-        else:
-            return Response(kg.serialize(format="turtle"), mimetype="text/turtle")
+            return Response("Error while parsing RDF:\n\n" + ttl, mimetype="text/plain")
+        return _negotiate_rdf_response(kg, ID, assess_json["target_url"], "/assessment")
     except InvalidId:
-        return Response(f"Cannot find evaluation {ID}", mimetype="text")
+        return Response(f"Invalid ID: {ID}", mimetype="text/plain", status=400)
 
 
 @fc_check_namespace.route("/metrics_all")
@@ -971,7 +952,7 @@ def list_routes():
 
 @socketio.on("webresource")
 def handle_webresource(url):
-    dev_logger.info("A new url to retrieve metadata from !")
+    app.logger.info("A new url to retrieve metadata from !")
 
 
 @socketio.on("evaluate_metric")
@@ -980,7 +961,7 @@ def handle_metric(json):
     socketio Handler for a metric calculation requests, calling FAIRMetrics API.
     emit the result of the test
 
-    @param json dict Contains the necessary informations to execute evaluate a metric.
+    @param json dict Contains the necessary information to execute evaluate a metric.
     """
 
     implem = json["implem"]
@@ -988,7 +969,7 @@ def handle_metric(json):
     metric_name = json["metric_name"]
     client_metric_id = json["id"]
     url = json["url"]
-    dev_logger.info("Testing: " + url)
+    app.logger.info(f"Testing {metric_name} on {url}")
 
     # if implem == "FAIRMetrics":
     # evaluate_fairmetrics(json, metric_name, client_metric_id, url)
@@ -1082,15 +1063,15 @@ def evaluate_fc_metrics(metric_name, client_metric_id, url):
     # print(metric_name)
     # print(METRICS_CUSTOM)
 
-    dev_logger.info("Evaluating FAIR-Checker metric")
+    app.logger.debug("Evaluating FAIR-Checker metric")
     # prod_logger.info("Evaluating FAIR-Checker metric")
     id = METRICS_CUSTOM[metric_name].get_id()
-    dev_logger.info("ID: " + id)
-    dev_logger.info("Client ID: " + client_metric_id)
+    app.logger.debug("ID: " + id)
+    app.logger.debug("Client ID: " + client_metric_id)
     # Faire une fonction recursive ?
     if cache.get(url) == "pulling":
         while True:
-            time.sleep(2)
+            time.sleep(0.2)
             if not cache.get(url) == "pulling":
                 webresource = cache.get(url)
                 break
@@ -1104,9 +1085,9 @@ def evaluate_fc_metrics(metric_name, client_metric_id, url):
 
     METRICS_CUSTOM[metric_name].set_web_resource(webresource)
     name = METRICS_CUSTOM[metric_name].get_principle_tag()
-    dev_logger.warning("Evaluation: " + metric_name)
+    app.logger.debug("Evaluation: " + metric_name)
 
-    # dev_logger.info("Evaluating: " + metric_name)
+    # logger.info("Evaluating: " + metric_name)
     result = METRICS_CUSTOM[metric_name].evaluate()
 
     score = result.get_score()
@@ -1128,12 +1109,7 @@ def evaluate_fc_metrics(metric_name, client_metric_id, url):
         id, name, score, str(evaluation_time), comment
     )
 
-    if app.config["ENV"] == "production":
-        b_url = app.config["SERVER_IP"] + "/"
-    else:
-        b_url = str(request.base_url)
-        if "socket.io" in str(request.base_url):
-            b_url = str(request.base_url).split("socket.io/")[0]
+    b_url = app.config["EVAL_URL"]
 
     csv_line = {
         "id": id,
@@ -1141,7 +1117,7 @@ def evaluate_fc_metrics(metric_name, client_metric_id, url):
         "score": score,
         "time": str(evaluation_time),
         "comment": comment,
-        "uri": b_url + "data/" + str(r.inserted_id),
+        "uri": b_url + str(r.inserted_id),
         "target_url": url,
     }
     emit_json = {
@@ -1151,17 +1127,18 @@ def evaluate_fc_metrics(metric_name, client_metric_id, url):
         "comment": comment,
         "recommendation": recommendation,
         "csv_line": csv_line,
-        "uri": b_url + "data/" + str(r.inserted_id),
+        "uri": b_url + str(r.inserted_id),
         "name": name,
         "target_url": url,
     }
+    app.logger.info(f"{str(url)} : {metric_name} = {str(score)}")
     emit("done_" + client_metric_id, emit_json)
 
 
 @socketio.on("done_fair_assessment")
 def handle_done_fair_assessment(data):
-    dev_logger.info("FAIR assessment done !")
-    dev_logger.info(data)
+    app.logger.info("FAIR assessment done !")
+    app.logger.info(data)
 
     client = MongoClient()
     db = client.fair_checker
@@ -1179,19 +1156,12 @@ def handle_done_fair_assessment(data):
         "generatedAtTime": datetime.now(),
     }
 
-    if app.config["ENV"] == "production":
-        b_url = app.config["SERVER_IP"] + "/"
-    else:
-        b_url = str(request.base_url)
-        if "socket.io" in str(request.base_url):
-            b_url = str(request.base_url).split("socket.io/")[0]
-
     r = db_assessments.insert_one(assessment)
     emit(
         "persisted_assessment",
         {
             "score": assessment["score"],
-            "uri": b_url + "assessment/" + str(r.inserted_id),
+            "uri": app.config["ASSESSMENT_URL"] + str(r.inserted_id),
         },
     )
 
@@ -1407,9 +1377,9 @@ def csv_download(uuid):
         return send_file(
             mem,
             as_attachment=True,
-            attachment_filename="results.csv",
+            download_name="results.csv",
             mimetype="text/csv",
-            cache_timeout=-1,
+            max_age=0,
         )
         # return send_from_directory(
         #     "./temp/" + sid,
@@ -1432,14 +1402,14 @@ def csv_download(uuid):
 @socketio.on("connect")
 def handle_connect():
     global FILE_UUID
-    print("The random id using uuid() is : ", end="")
+    # print("The random id using uuid() is : ", end="")
     FILE_UUID = str(uuid.uuid1())
-    print(FILE_UUID)
-    print(request)
+    # print(FILE_UUID)
+    # print(request)
 
     sid = request.sid
 
-    dev_logger.info("Connected with SID " + sid)
+    app.logger.info("Connected with SID " + sid)
 
     # Creates a new temp file
     # with open("./temp/" + sid, 'w') as fp:
@@ -1448,11 +1418,11 @@ def handle_connect():
 
 @socketio.on("disconnect")
 def handle_disconnected():
-    print("Disconnected")
+    app.logger.debug("Disconnected")
     sid = request.sid
 
     time.sleep(5)
-    print("Cleaning temp file after disconnect: " + sid)
+    app.logger.debug("Cleaning temp file after disconnect: " + sid)
     if os.path.exists("./temp/" + sid):
         os.remove("./temp/" + sid)
 
@@ -1473,6 +1443,10 @@ def handle_get_latest_triples():
     emit("send_triples", {"triples": list_triples})
 
 
+# B: Return the length of a KG but you can also get its type by using
+# B: the name that of the graph returned by the ConjuctiveGraph.query() function
+# B: of RDFlib. It's at least used to detect the type of the graph (datacite for instance)
+# B: of the KG produced in the /inspect web page
 def named_kg_len(kgs):
     query_num = """
     SELECT ?g (COUNT(*) AS ?count)
@@ -1492,6 +1466,7 @@ def named_kg_len(kgs):
 
 @socketio.on("change_rdf_type")
 def handle_change_rdf_type(data):
+    logging.warning("test 2")
     sid = request.sid
     RDF_TYPE[sid] = data["rdf_type"]
     kgs = KGS[sid]
@@ -1516,33 +1491,30 @@ def handle_embedded_annot_2(data):
 
     @param data dict Contains the data needed to aggregate (url, etc).
     """
-    # step = 0
-    print("handle annot_2")
+
     sid = request.sid
-    print(sid)
-    RDF_TYPE[sid] = "trig"
+    RDF_TYPE[sid] = "trig"  # B: Not cleaned afterwards - Memory leak incoming
     uri = str(data["url"])
-    print("retrieving embedded annotations for " + uri)
-    print("Retrieve KG for uri: " + uri)
+    app.logger.info("Retrieve KG for uri: " + uri)
 
     web_resource = WebResource(uri)
-    # kg = web_resource.get_rdf()
-    kgs = web_resource.get_wr_kg_dataset()
-    # print(kgs.serialize(format="trig"))
-    # nb_triples = len(kgs)
-    # print(nb_triples)
+    kg = web_resource.get_rdf()
 
-    KGS[sid] = kgs
+    KGS[sid] = (
+        kg  # B: Not cleaned afterwards - Memory leak incoming + information duplication
+    )
 
     # for kg in kgs.graphs():
     #     print(kg)
 
-    kgs_len = named_kg_len(kgs)
+    kgs_len = named_kg_len(kg)
 
     emit(
         "send_annot_2",
         {
-            "kg": str(kgs.serialize(format=RDF_TYPE[sid])),
+            "kg": str(
+                kg.serialize(format=RDF_TYPE[sid])
+            ),  # B: RDF_TYPE[sid] is set before, useless variable so far
             "kgs_len": kgs_len,
         },
     )
@@ -1644,108 +1616,6 @@ def handle_describe_loa(data):
     )
 
 
-@DeprecationWarning
-@socketio.on("retrieve_embedded_annot")
-def handle_embedded_annot(data):
-    """
-    socketio Handler to aggregate original page metadata with sparql endpoints.
-    emit the result of sparql requests
-
-    @param data dict Contains the data needed to aggregate (url, etc).
-    """
-    step = 0
-    sid = request.sid
-    print(sid)
-    uri = str(data["url"])
-    print("retrieving embedded annotations for " + uri)
-    print("Retrieve KG for uri: " + uri)
-    # page = requests.get(uri)
-    # html = page.content
-
-    # use selenium to retrieve Javascript genereted content
-    html = util.get_html_selenium(uri)
-
-    d = extruct.extract(
-        html, syntaxes=["microdata", "rdfa", "json-ld"], errors="ignore"
-    )
-
-    kg = ConjunctiveGraph()
-
-    # kg = util.get_rdf_selenium(uri, kg)
-
-    # kg = util.extruct_to_rdf(d)
-
-    base_path = Path(__file__).parent  # current directory
-    static_file_path = str((base_path / "static/data/jsonldcontext.json").resolve())
-
-    # remove whitespaces from @id values after axtruct
-    for key, val in d.items():
-        for dict in d[key]:
-            list(util.replace_value_char_for_key("@id", dict, " ", "_"))
-
-    for md in d["json-ld"]:
-        if "@context" in md.keys():
-            if ("https://schema.org" in md["@context"]) or (
-                "http://schema.org" in md["@context"]
-            ):
-                md["@context"] = static_file_path
-        kg.parse(data=json.dumps(md, ensure_ascii=False), format="json-ld")
-    for md in d["rdfa"]:
-        if "@context" in md.keys():
-            if ("https://schema.org" in md["@context"]) or (
-                "http://schema.org" in md["@context"]
-            ):
-                md["@context"] = static_file_path
-        kg.parse(data=json.dumps(md, ensure_ascii=False), format="json-ld")
-    for md in d["microdata"]:
-        if "@context" in md.keys():
-            if ("https://schema.org" in md["@context"]) or (
-                "http://schema.org" in md["@context"]
-            ):
-                md["@context"] = static_file_path
-        kg.parse(data=json.dumps(md, ensure_ascii=False), format="json-ld")
-
-    KGS[sid] = kg
-
-    step += 1
-    emit("update_annot", step)
-    emit("send_annot", str(kg.serialize(format="turtle").decode()))
-    print(len(kg))
-
-    # check if id or doi in uri
-    if util.is_DOI(uri):
-        uri = util.get_DOI(uri)
-        print(f"FOUND DOI: {uri}")
-        # describe on lod.openair
-
-        # @TODO fix wikidata / LOA / etc. access
-        kg = util.describe_openaire(uri, kg)
-        step += 1
-        emit("update_annot", step)
-        emit("send_annot", str(kg.serialize(format="turtle").decode()))
-        print(len(kg))
-
-    # kg = util.describe_opencitation(uri, kg)
-    # step += 1
-    # emit('update_annot', step)
-    # emit('send_annot', str(kg.serialize(format='turtle').decode()))
-    # print(len(kg))
-    #
-    # kg = util.describe_wikidata(uri, kg)
-    # step += 1
-    # emit('update_annot', step)
-    # emit('send_annot', str(kg.serialize(format='turtle').decode()))
-    # print(len(kg))
-
-    kg = util.describe_biotools(uri, kg)
-    step += 1
-    emit("update_annot", step)
-    emit("send_annot", str(kg.serialize(format="turtle").decode()))
-    print(f"ended with step {step}")
-    print(len(kg))
-    print(step)
-
-
 @socketio.on("complete_kg")
 def handle_complete_kg(json):
     print("completing KG for " + str(json["url"]))
@@ -1762,39 +1632,6 @@ def check_vocabularies(data):
     kg = KGS[sid]
 
     inspect_onto_reg(kg, True)
-
-
-@DeprecationWarning
-@socketio.on("check_kg_shape")
-def check_kg_shape(data):
-    sid = request.sid
-    print(sid)
-    if sid not in KGS.keys():
-        handle_embedded_annot_2(data)
-    elif not KGS[sid]:
-        handle_embedded_annot_2(data)
-    kg = KGS[sid]
-
-    warnings, errors = util.shape_checks(kg)
-    data = {"errors": errors, "warnings": warnings}
-    emit("done_check_shape", data)
-
-
-@DeprecationWarning
-@socketio.on("check_kg_shape_old")
-def check_kg_shape_old(data):
-    print("shape validation started")
-    sid = request.sid
-    print(sid)
-    kg = KGS[sid]
-
-    if not kg:
-        print("cannot access current knowledge graph")
-    elif len(kg) == 0:
-        print("cannot validate an empty knowledge graph")
-
-    results = validate_any_from_KG(kg)
-    emit("done_check_shape", results)
 
 
 def evaluate_bioschemas_profiles(kg):
@@ -1814,7 +1651,7 @@ def evaluate_bioschemas_profiles(kg):
         if result_key not in results:
             results[result_key] = results_type[result_key]
 
-    # TODO Try similarity match her for profiles that are not matched
+    # TODO Try similarity matcher for profiles that are not matched
 
     print(results.keys())
 
@@ -1838,6 +1675,49 @@ def check_kg_shape_2(data):
     # results = validate_any_from_KG(kg)
 
     emit("done_check_shape", results)
+
+
+def evaluate_datacite_profile(kg):
+    datacite_results = validate_md(kg, datacite_profile)
+    return datacite_results
+
+
+def evaluate_ena53_profile(kg):
+    ena53_results = validate_md_ena53(kg, ena53_profile)
+    return ena53_results
+
+
+@socketio.on("check_ena53")
+def check_ena53(data):
+    logger.info("ENA53 validation started")
+    sid = request.sid
+    kg = KGS[sid]
+
+    if not kg:
+        logger.warning("cannot access current knowledge graph")
+    elif len(kg) == 0:
+        logger.warning("cannot validate an empty knowledge graph")
+
+    results = evaluate_ena53_profile(kg)
+    logger.info("ENA53 validation results: " + json.dumps(results, indent=4))
+
+    emit("done_check_ena53", results)
+
+
+@socketio.on("check_datacite")
+def check_datacite(data):
+    logger.info("datacite validation started")
+    sid = request.sid
+    kg = KGS[sid]
+
+    if not kg:
+        logger.warning("cannot access current knowledge graph")
+    elif len(kg) == 0:
+        logger.warning("cannot validate an empty knowledge graph")
+
+    results = evaluate_datacite_profile(kg)
+
+    emit("done_check_datacite", results)
 
 
 def update_bioschemas_valid(func):
@@ -2249,8 +2129,21 @@ if __name__ == "__main__":
 
     elif args.web:
         logging.info("Starting webserver")
-        try:
-            socketio.run(app, host="127.0.0.1", port=5000, debug=True)
-        finally:
-            browser = WebResource.WEB_BROWSER_HEADLESS
-            browser.quit()
+        # SERVER_URL is the public URL (used to build IRIs/links); it must not
+        # be used as the bind address: on staging/production its hostname
+        # resolves to the proxy's public IP, which is not assigned to a local
+        # interface ("Cannot assign requested address"). The reverse proxy runs
+        # on the same VM, so listen on loopback unless FAIR_CHECKER_HOST says
+        # otherwise (e.g. 0.0.0.0 for a proxy on another machine or a container).
+        bind_host = os.getenv("FAIR_CHECKER_HOST", "127.0.0.1")
+        bind_port = int(os.getenv("FAIR_CHECKER_PORT", "5000"))
+        logging.info(f"Listening on {bind_host}:{bind_port}")
+        logging.info(f"Click on {app.config['SERVER_URL']} to access FAIR-Checker")
+        socketio.run(
+            app,
+            host=bind_host,
+            port=bind_port,
+            # The Werkzeug debugger allows code execution: development only.
+            debug=app_env not in ("production", "staging"),
+            log_output=False,
+        )
