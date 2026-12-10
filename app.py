@@ -116,19 +116,64 @@ plugins = plugin_loader.load()
 
 SAMPLE_RESOURCES = {}
 
-for plugin in plugins:
-    SAMPLE_RESOURCES[plugin.name] = plugin.resource_examples
-    for metric in plugin.metrics:
-        print(metric.name)
-        
+DEFAULT_PLUGIN_NAME = "FAIR-Checker default plugin"
 
 
+def build_plugins_metrics(
+    plugins, default_plugin_name=DEFAULT_PLUGIN_NAME
+):
+    """Build one FAIR-Checker metrics registry per plugin.
 
-factory = FAIRMetricsFactory()
-METRICS_CUSTOM = factory.get_FC_metrics(plugin.metrics) # Will use the default plugin metrics as a reference
+    For each loaded plugin, ``FAIRMetricsFactory.get_FC_metrics`` creates
+    fresh metric instances carrying that plugin's names, descriptions and
+    (weak / strong) recommendations. Recommendations missing from a plugin
+    (e.g. a plugin that only defines 'weak' for a metric) fall back to the
+    default plugin's equivalent text, so no evaluation can render empty or
+    crash on a missing key.
 
-for i, key in enumerate(METRICS_CUSTOM):
-    METRICS_CUSTOM[key].set_id("FC_" + str(i))
+    @return (PLUGINS_METRICS, METRICS_CUSTOM) where PLUGINS_METRICS maps
+    plugin name -> metric registry and METRICS_CUSTOM is the default
+    plugin's registry (used by the REST API and the /check page).
+    """
+    plugins_metrics = {}
+    default_metrics = None
+
+    for plugin in plugins:
+        SAMPLE_RESOURCES[plugin.name] = plugin.resource_examples
+        metrics = FAIRMetricsFactory.get_FC_metrics(plugin.metrics)
+        for i, key in enumerate(metrics):
+            metrics[key].set_id("FC_" + str(i))
+        if plugin.name == default_plugin_name:
+            default_metrics = metrics
+        plugins_metrics[plugin.name] = metrics
+
+    if default_metrics is None and plugins:
+        # No plugin with the expected default name: fall back to the first one
+        default_metrics = plugins_metrics[plugins[0].name]
+
+    if default_metrics is not None:
+        for metrics in plugins_metrics.values():
+            if metrics is default_metrics:
+                continue
+            for key, metric in metrics.items():
+                default_metric = default_metrics.get(key)
+                if default_metric is None:
+                    continue
+                for level in ("weak", "strong"):
+                    if (
+                        level not in (metric.recommendations or {})
+                        and level in (default_metric.recommendations or {})
+                    ):
+                        metric.recommendations = dict(metric.recommendations or {})
+                        metric.recommendations[level] = default_metric.recommendations[
+                            level
+                        ]
+
+    return plugins_metrics, default_metrics
+
+
+METRICS_CUSTOM = None  # set below by build_plugins_metrics
+PLUGINS_METRICS, METRICS_CUSTOM = build_plugins_metrics(plugins)
     
 
 
@@ -983,13 +1028,24 @@ def handle_metric(json):
     metric_name = json["metric_name"]
     client_metric_id = json["id"]
     url = json["url"]
-    print(METRICS_CUSTOM)
+    # Select the plugin whose metric recommendations should be used.
+    # Unknown or missing plugin names fall back to the default plugin.
+    plugin_name = json.get("plugin")
+    metrics = PLUGINS_METRICS.get(plugin_name) or METRICS_CUSTOM
+
+    if metric_name not in metrics:
+        app.logger.warning(
+            f"Metric '{metric_name}' not found in plugin '{plugin_name}', "
+            "falling back to the default plugin"
+        )
+        metrics = METRICS_CUSTOM
+
     app.logger.info(f"Testing {metric_name} on {url}")
 
     # if implem == "FAIRMetrics":
     # evaluate_fairmetrics(json, metric_name, client_metric_id, url)
     if implem == "FAIR-Checker":
-        evaluate_fc_metrics(metric_name, client_metric_id, url)
+        evaluate_fc_metrics(metric_name, client_metric_id, url, metrics)
     else:
         print("Invalid implem")
         logging.warning("Invalid implem")
@@ -1074,13 +1130,14 @@ def evaluate_fairmetrics(json, metric_name, client_metric_id, url):
     print("DONE " + principle)
 
 
-def evaluate_fc_metrics(metric_name, client_metric_id, url):
+def evaluate_fc_metrics(metric_name, client_metric_id, url, metrics=None):
     # print(metric_name)
-    # print(METRICS_CUSTOM)
+    if metrics is None:
+        metrics = METRICS_CUSTOM
 
     app.logger.debug("Evaluating FAIR-Checker metric")
     # prod_logger.info("Evaluating FAIR-Checker metric")
-    id = METRICS_CUSTOM[metric_name].get_id()
+    id = metrics[metric_name].get_id()
     app.logger.debug("ID: " + id)
     app.logger.debug("Client ID: " + client_metric_id)
     # Faire une fonction recursive ?
@@ -1098,12 +1155,12 @@ def evaluate_fc_metrics(metric_name, client_metric_id, url):
     elif isinstance(cache.get(url), WebResource):
         webresource = cache.get(url)
 
-    METRICS_CUSTOM[metric_name].set_web_resource(webresource)
-    name = METRICS_CUSTOM[metric_name].get_principle_tag()
+    metrics[metric_name].set_web_resource(webresource)
+    name = metrics[metric_name].get_principle_tag()
     app.logger.debug("Evaluation: " + metric_name)
 
     # logger.info("Evaluating: " + metric_name)
-    result = METRICS_CUSTOM[metric_name].evaluate()
+    result = metrics[metric_name].evaluate()
 
     score = result.get_score()
     # Eval time removing microseconds
@@ -1119,7 +1176,7 @@ def evaluate_fc_metrics(metric_name, client_metric_id, url):
     # Persist Evaluation oject in MongoDB
     r = result.persist(str(SOURCE.UI))
 
-    id = METRICS_CUSTOM[metric_name].get_id()
+    id = metrics[metric_name].get_id()
     csv_line = '"{}"\t"{}"\t"{}"\t"{}"\t"{}"'.format(
         id, name, score, str(evaluation_time), comment
     )
