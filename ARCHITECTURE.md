@@ -6,12 +6,13 @@ _Design views of FAIR-Checker — the Flask application and REST API that assess
 
 ## 📋 Overview
 
-Two views of the same system, each answering one question:
+Three views of the system, each answering one question:
 
 | View                                                    | Question it answers                       | Audience               |
 | ------------------------------------------------------- | ----------------------------------------- | ---------------------- |
 | [Component view](#-component-view)                      | What are the parts, and how do they depend on each other? | New developers, reviewers |
 | [Class contract](#-metrics-framework-class-contract)    | What contract must a metric fulfill?      | Metric contributors    |
+| [Profile evaluation](#-metadata-profile-evaluation)     | How is metadata validated against community profiles? | Contributors working on `profiles/` |
 
 Both diagrams are drawn at **one level above the code**: adding a new metric must not require redrawing them. The acceptance test for the abstraction level:
 
@@ -187,6 +188,109 @@ Reading notes:
 
 ---
 
+## 🔍 Metadata profile evaluation
+
+Profiles answer a complementary question to the FAIR metrics: does the resource's metadata **conform to a community specification**? The subsystem has two mechanisms sharing one validation engine — a profile is compiled to a SHACL `NodeShape` with a Jinja2 template, then validated against per-subject sub-graphs with **pyshacl**.
+
+| Mechanism              | Profile source                                                             | Entry points                     |
+| ---------------------- | -------------------------------------------------------------------------- | -------------------------------- |
+| Bioschemas (dynamic)   | `ProfileFactory`: remote JSON-LD specs, or cached `bs_profiles.json`       | `check_kg_shape_2`, `/bioschemas_validation` |
+| DataCite (static)      | Hardcoded property lists in `DataciteProfile.py`                           | `check_datacite`                 |
+| ENA53 / Biosample (static) | Hardcoded property lists in `BiosampleProfile.py`                      | `check_ena53`                    |
+
+The dynamic mechanism matches entities to profiles two ways, merged by `evaluate_bioschemas_profiles()`: **by `dct:conformsTo`** (SPARQL lookup, then fetch of the exact spec version, with deprecated/latest status checked against the BioSchemas `profile_versions.yaml`) and **by `rdf:type`** (iteration over the `PROFILES` registry). A third, score-based use — `compute_similarity()` — powers the `/suggest_profile` recommendation (beta feature).
+
+```mermaid
+classDiagram
+    accTitle: FAIRChecker Profile Evaluation Classes
+    accDescr: Class diagram of the metadata profile evaluation subsystem. Bioschemas profiles are created dynamically by ProfileFactory into the PROFILES registry; DataCite and ENA53 are static modules; app.py entry points validate a resource's RDF graph through all of them using SHACL.
+
+    namespace BioschemasProfiles {
+        class Profile {
+            +shape_name: str
+            +target_classes: List~str~
+            +min_props: List~str~
+            +rec_props: List~str~
+            +ref_profile: str
+            +latest: bool
+            +deprecated: bool
+            +shacl_shape: str
+            +gen_SHACL_from_profile() str
+            +validate_shape(kg, shacl_shape) Tuple
+            +match_sub_kgs_from_profile(kg) List
+            +compute_similarity(kg) float
+        }
+
+        class ProfileFactory {
+            +create_profile_from_remote(url) Profile
+            +create_profile_from_ref_profile(ref) Profile
+            +create_all_profiles_from_specifications() Map
+            +list_all_conformsto() List
+        }
+
+        class PROFILES {
+            <<registry>>
+            +registry: Map~str,Profile~
+        }
+    }
+
+    namespace StaticProfiles {
+        class DataciteProfile {
+            <<module>>
+            +datacite_profile: dict
+            +validate_md(graph, profile) dict
+            +validate_shape(kg, shacl_shape) Tuple
+        }
+
+        class BiosampleProfile {
+            <<module>>
+            +ena53_profile: dict
+            +validate_md(graph, profile) dict
+            +validate_shape(kg, shacl_shape) Tuple
+        }
+    }
+
+    namespace WebLayer {
+        class AppHandlers {
+            <<module>>
+            +check_kg_shape_2(data) void
+            +check_ena53(data) void
+            +check_datacite(data) void
+            +evaluate_bioschemas_profiles(kg) Map
+            +suggest_profile(kg) Map
+        }
+    }
+
+    ProfileFactory ..> Profile : instantiates
+    ProfileFactory ..> PROFILES : seeds
+    PROFILES o-- Profile : holds
+    AppHandlers ..> ProfileFactory : profile validation
+    AppHandlers ..> PROFILES : similarity ranking
+    AppHandlers ..> DataciteProfile : check_datacite
+    AppHandlers ..> BiosampleProfile : check_ena53
+
+    note for Profile "gen_SHACL_from_profile() renders a SHACL NodeShape with Jinja2: min_props become sh:Violation, rec_props become sh:Warning. validate_shape() delegates to pyshacl with RDFS inference and returns (conforms, warnings, errors)."
+    note for ProfileFactory "PROFILES is seeded at import from bs_profiles.json, downloaded from the BioSchemas DDE on first run. The module-level helpers dyn_evaluate_profile_with_conformsto() and evaluate_profile_from_type() implement the two matching strategies."
+    note for DataciteProfile "Same pattern duplicated in BiosampleProfile.py: hardcoded property lists, Jinja2 SHACL template, validate_md(). Neither module subclasses Profile or registers with the factory."
+
+    style Profile fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
+    style ProfileFactory fill:#dbeafe,stroke:#2563eb,stroke-width:2px,color:#1e3a5f
+    style DataciteProfile fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    style BiosampleProfile fill:#dcfce7,stroke:#16a34a,stroke-width:2px,color:#14532d
+    style PROFILES fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,color:#1f2937
+    style AppHandlers fill:#f3f4f6,stroke:#6b7280,stroke-width:2px,color:#1f2937
+```
+
+Reading notes:
+
+- **Color convention:** blue = framework/core, green = concrete implementations, gray = registries and web-layer plumbing.
+- **Where the graph comes from:** the Socket.IO handlers validate the per-session knowledge graph (`KGS[sid]`) built earlier by the acquisition layer; the `/bioschemas_validation` route builds a fresh `WebResource` graph instead.
+- **Failure path:** `create_profile_from_remote()` raises `BioschemasProfileNotFoundException` (defined in [FairCheckerExceptions.py](metrics/FairCheckerExceptions.py)) when a spec version cannot be fetched; `dyn_evaluate_profile_with_conformsto()` catches it and looks up the latest published version via `profile_versions.yaml`.
+- **Known duplication:** the two static modules repeat the `validate_shape` pattern instead of reusing `Profile`. Documented as-is; per [AGENTS.md](AGENTS.md) §7 ("extend, don't branch") this is a refactor candidate, not the pattern to copy.
+- **Excluded:** `profiles/bioschemas_shape_gen.py` (offline SHACL-generation script, legacy) and the per-profile JSON dumps (`bs_profiles.json`, `bioschemas.json`) — generated data, not design.
+
+---
+
 ## 🔧 Keeping these diagrams in sync
 
 | Change                                | Update                                                                      |
@@ -194,8 +298,8 @@ Reading notes:
 | Metric added or removed               | Component diagram: count in the `*_Impl` node label; class diagram: the note on `AbstractFAIRMetrics` |
 | New hook or behavior change in `evaluate()` | Class diagram note + the reading notes below it                       |
 | New layer, module, or external service | Component view                                                             |
-| New profile                           | Component view: `profile_impls` label                                       |
-| Layering conventions change           | Both diagrams + [AGENTS.md](AGENTS.md) §6–7 in the same PR                  |
+| New profile                           | Component view: `profile_impls` label; profile class diagram if the mechanism or a factory method changes |
+| Layering conventions change           | All diagrams + [AGENTS.md](AGENTS.md) §6–7 in the same PR                |
 
 Related sources:
 
@@ -203,4 +307,7 @@ Related sources:
 - [metrics/AbstractFAIRMetrics.py](metrics/AbstractFAIRMetrics.py) — the template method
 - [metrics/FAIRMetricsFactory.py](metrics/FAIRMetricsFactory.py) — the registry
 - [metrics/Evaluation.py](metrics/Evaluation.py) and [metrics/WebResource.py](metrics/WebResource.py) — result and acquisition contracts
+- [profiles/Profile.py](profiles/Profile.py) — SHACL shape generation and pyshacl validation
+- [profiles/ProfileFactory.py](profiles/ProfileFactory.py) — factory, `PROFILES` registry, matching strategies
+- [profiles/DataciteProfile.py](profiles/DataciteProfile.py) and [profiles/BiosampleProfile.py](profiles/BiosampleProfile.py) — static profile modules
 - [docs/](docs/index.rst) — Sphinx user documentation served by the app at `/docs`
