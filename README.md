@@ -122,7 +122,12 @@ To run the Fair-Checker application run the following command:
 ```
 bash
 export FLASK_ENV=production
-poetry run python app.py --web
+
+## Run the app with no logs redirected to log file
+poetry run python app.py --web 
+
+## Run the app a logs redirected to logs file
+poetry run python app.py --web 2>&1 | tee -a app.log 
 ```
 
 ## License
